@@ -41,3 +41,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.spec.bak
+
+#local
+agent-local.toml
+.local_data/
+

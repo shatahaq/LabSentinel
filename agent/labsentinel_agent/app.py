@@ -8,9 +8,9 @@ What it starts, in order:
 1. **Recovery** — restore any browser policy left behind by an abnormal exit,
    before touching anything else.
 2. **Tray bridge** — so the participant can see monitoring status immediately.
-3. **Enforcement** — safety gate, whitelist matcher, process detection by
-   polling (every ``poll_fallback_interval_s``, default 3 s). The WMI event
-   source in platform/win_detector.py exists but is not wired in.
+3. **Enforcement** — safety gate, whitelist matcher, hybrid process
+   detection (Windows WMI ``Win32_ProcessStartTrace`` + polling fallback
+   every ``poll_fallback_interval_s``).
 4. **Transport** — find the dashboard by UDP broadcast (or a configured URL)
    and keep the connection alive.
 
@@ -43,7 +43,11 @@ from labsentinel_agent.core import AgentCore, RuntimeState, _Detector
 from labsentinel_agent.desktop.access import DesktopAccess, DesktopCapturer
 from labsentinel_agent.desktop.proxy import DesktopProxy
 from labsentinel_agent.desktop.spawn import console_user
-from labsentinel_agent.enforce.detector import PollingProcessSource
+from labsentinel_agent.enforce.detector import (
+    EventProcessSource,
+    HybridProcessSource,
+    PollingProcessSource,
+)
 from labsentinel_agent.enforce.engine import EnforcementEngine, ViolationRecord
 from labsentinel_agent.enforce.identity import ProcessInfo
 from labsentinel_agent.enforce.matcher import WhitelistMatcher
@@ -195,8 +199,11 @@ class LabSentinelAgent:
         )
 
         safety = SafetyPolicy(own_pids=frozenset({_own_pid()}))
-        self.detector_source = PollingProcessSource(
-            _snapshot, interval_s=config.poll_fallback_interval_s
+        self.detector_source = HybridProcessSource(
+            primary=_wmi_source(),
+            fallback=PollingProcessSource(
+                _snapshot, interval_s=config.poll_fallback_interval_s
+            ),
         )
         self.engine = EnforcementEngine(
             safety=safety,
@@ -655,6 +662,14 @@ def _set_window_source(provider: Callable[[], dict[int, str] | None] | None) -> 
     from labsentinel_agent.platform.win_process import set_window_index_provider
 
     set_window_index_provider(provider)
+
+
+def _wmi_source() -> EventProcessSource | None:
+    if not _IS_WINDOWS:
+        return None
+    from labsentinel_agent.platform.win_detector import WmiProcessStartSource
+
+    return WmiProcessStartSource(poll_ms=100)
 
 
 def _snapshot() -> list[ProcessInfo]:
