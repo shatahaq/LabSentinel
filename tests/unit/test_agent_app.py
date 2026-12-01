@@ -359,3 +359,46 @@ async def test_policy_left_by_a_crash_is_restored_on_start(
     await restarted.run()
     await restarted.shutdown()
     assert _policy_values(registry) == before
+
+
+# ---------------------------------------- startup sweep waits for fresh rules
+async def test_startup_sweep_skips_stale_cache_when_newer_ruleset_arrives(
+    tmp_path: Path, registry: FakeRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labsentinel_shared.rules import RuleSet
+
+    agent = LabSentinelAgent(_config(tmp_path))
+    agent.startup_sync_grace_s = 0.05
+    agent.runtime.ruleset = RuleSet(revision=1)
+
+    swept = {"n": 0}
+
+    async def fake_sweep() -> None:
+        swept["n"] += 1
+
+    monkeypatch.setattr(agent.core, "sweep_running", fake_sweep)
+
+    # Simulate a newer ruleset arriving during the grace window.
+    agent.runtime.ruleset = RuleSet(revision=2)
+    await agent._startup_sweep(cached_revision=1)
+    assert swept["n"] == 0
+
+
+async def test_startup_sweep_runs_cached_rules_when_offline(
+    tmp_path: Path, registry: FakeRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from labsentinel_shared.rules import RuleSet
+
+    agent = LabSentinelAgent(_config(tmp_path))
+    agent.startup_sync_grace_s = 0.01
+    agent.runtime.ruleset = RuleSet(revision=1)
+
+    swept = {"n": 0}
+
+    async def fake_sweep() -> None:
+        swept["n"] += 1
+
+    monkeypatch.setattr(agent.core, "sweep_running", fake_sweep)
+
+    await agent._startup_sweep(cached_revision=1)
+    assert swept["n"] == 1

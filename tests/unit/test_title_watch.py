@@ -166,3 +166,52 @@ async def test_run_loop_survives_foreground_errors() -> None:
     box["w"] = watcher
     await asyncio.wait_for(watcher.run(), timeout=2)
     assert ticks["n"] == 3  # looped, survived the errors, then stopped
+
+
+# -------------------------------------- multi-browser & multi-window detection
+def test_normalize_strips_multi_browser_and_edge_tab_suffixes() -> None:
+    assert normalize_title("Facebook - Brave") == "facebook"
+    assert normalize_title("Roblox - Mozilla Firefox") == "roblox"
+    assert normalize_title("ChatGPT - Opera") == "chatgpt"
+    assert (
+        normalize_title("ChatGPT and 3 more pages - Work - Microsoft Edge") == "chatgpt"
+    )
+
+
+@pytest.mark.asyncio
+async def test_detects_blocked_site_in_background_browser_window() -> None:
+    """Split-screen / unfocused browser showing a blocked site must still be caught."""
+    w, hits = _watcher(
+        foreground=lambda: ("code.exe", "main.py - Visual Studio Code"),
+        all_windows=lambda: [
+            ("code.exe", "main.py - Visual Studio Code"),
+            ("chrome.exe", "Facebook - Google Chrome"),
+            ("brave.exe", "Roblox - Brave"),
+        ],
+    )
+    first = await w.check_once()
+    assert first is not None
+    assert {h.matched for h in hits} == {"facebook", "roblox"}
+
+
+@pytest.mark.asyncio
+async def test_detects_firefox_foreground_window() -> None:
+    w, hits = _watcher(foreground=lambda: ("firefox.exe", "Roblox - Mozilla Firefox"))
+    hit = await w.check_once()
+    assert hit is not None and hit.matched == "roblox"
+    assert len(hits) == 1
+
+
+@pytest.mark.asyncio
+async def test_detects_second_window_of_same_browser_process() -> None:
+    """Multiple Edge/Chrome windows share one PID; background window must still hit."""
+    w, hits = _watcher(
+        foreground=lambda: ("msedge.exe", "Lab Sentinel"),
+        all_windows=lambda: [
+            ("msedge.exe", "Lab Sentinel"),
+            ("msedge.exe", "Facebook - Personal - Microsoft Edge"),
+        ],
+    )
+    hit = await w.check_once()
+    assert hit is not None and hit.matched == "facebook"
+    assert len(hits) == 1

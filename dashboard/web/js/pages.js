@@ -196,10 +196,10 @@
         go.addEventListener("click", async () => {
           const name = $("#sess-name").value.trim();
           if (!name) { toast("Nama sesi belum diisi", "Nama ini dipakai sebagai judul laporan.", "warn"); return; }
-          const mode = ($('[data-mode][aria-pressed="true"]') || {}).dataset.mode || "lab";
+          const mode = ($('#sess-modes [data-mode][aria-pressed="true"]') || {}).dataset.mode || "lab";
           await withBusy(go, async () => {
             const res = await API.startSession(name, mode);
-            if (res.ok) { close(); toast("Sesi dimulai", `${name}, mode ${modeLabel(mode)}.`, "ok"); global.App.refresh(); }
+            if (res.ok) { close(); toast("Sesi dimulai", `${name}, mode ${modeLabel(mode)}.`, "ok"); global.App.refresh(); if ($("#mode-row")) renderRules(); }
             else toast("Sesi gagal dimulai", res.error, "error");
           });
         });

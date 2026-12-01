@@ -106,11 +106,16 @@ def current_session_id() -> int:
     return -1 if session is None else session
 
 
-def local_window_index() -> dict[int, str]:
-    """Visible top-level windows of *this* session, via EnumWindows."""
+def local_visible_windows() -> list[tuple[int, str]]:
+    """All visible top-level (pid, title) pairs in *this* session, via EnumWindows.
+
+    Unlike ``local_window_index()``, this keeps every window belonging to a
+    multi-window browser process (Chrome/Edge/Brave/Firefox share one browser
+    PID across multiple windows).
+    """
     if not _IS_WINDOWS:
-        return {}
-    index: dict[int, str] = {}
+        return []
+    windows: list[tuple[int, str]] = []
 
     def _cb(hwnd: int, _: object) -> bool:
         try:
@@ -120,7 +125,7 @@ def local_window_index() -> dict[int, str]:
             if not title:
                 return True
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            index.setdefault(pid, title)
+            windows.append((pid, title))
         except Exception:
             pass
         return True
@@ -129,6 +134,14 @@ def local_window_index() -> dict[int, str]:
         win32gui.EnumWindows(_cb, None)
     except Exception:
         log.debug("EnumWindows failed", exc_info=True)
+    return windows
+
+
+def local_window_index() -> dict[int, str]:
+    """Visible top-level windows of *this* session (one title per pid)."""
+    index: dict[int, str] = {}
+    for pid, title in local_visible_windows():
+        index.setdefault(pid, title)
     return index
 
 

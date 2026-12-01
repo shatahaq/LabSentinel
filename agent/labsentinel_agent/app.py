@@ -233,6 +233,7 @@ class LabSentinelAgent:
         )
         self.titles = TitleWatcher(
             foreground=self.desktop.foreground,
+            all_windows=_visible_windows,
             ruleset_provider=self.runtime.effective_ruleset,
             enabled=lambda: self.runtime.state is AgentState.ENFORCING,
             on_hit=self._on_title_hit,
@@ -251,6 +252,7 @@ class LabSentinelAgent:
         self._started = False
         self.dashboard_name = ""  # from the discovery beacon, when found that way
         self.pair_timeout_s: float | None = None  # --pair-only: None = PAIR_ONLY_TIMEOUT_S
+        self.startup_sync_grace_s: float = 4.0  # wait briefly for fresh rules before cached sweep
 
     # ------------------------------------------------------------ lifecycle
     async def run(self) -> int:
@@ -319,8 +321,7 @@ class LabSentinelAgent:
             backoff=BackoffPolicy(),
         )
         self.core.attach_client(self.client)
-
-        await self.core.sweep_running()
+        cached_rev = cached.revision if cached is not None else None
 
         self.watchdog.start()
         extra: list[asyncio.Future[Any]] = []
@@ -329,6 +330,7 @@ class LabSentinelAgent:
         link = asyncio.ensure_future(self.client.run(self._find_dashboard))
         tasks: list[asyncio.Future[Any]] = [
             link,
+            asyncio.ensure_future(self._startup_sweep(cached_rev)),
             asyncio.ensure_future(self.core.run_detection()),
             asyncio.ensure_future(self.streamer.run()),
             asyncio.ensure_future(self.titles.run()),
@@ -522,10 +524,36 @@ class LabSentinelAgent:
         while True:
             if self.client is not None:
                 await self.client.connected.wait()
-            if await self.core.emit_violation(record):
+            if await self.core.emit_violation(record, queue_if_offline=False):
                 log.info("reported the abnormal end of the previous run")
                 return
             await asyncio.sleep(2.0)
+
+    async def _startup_sweep(self, cached_revision: int | None) -> None:
+        """Wait briefly for fresh dashboard rules before sweeping with cached ones.
+
+        Prevents a stale local cache from closing newly whitelisted apps before
+        the initial handshake delivers the latest ruleset. If the dashboard is
+        offline (or already on the same revision), enforcement sweeps once the
+        grace window elapses.
+        """
+        if cached_revision is None:
+            return
+        if self.startup_sync_grace_s > 0:
+            if self.client is not None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self.client.connected.wait(),
+                        timeout=self.startup_sync_grace_s,
+                    )
+            # Give on_ruleset a short moment after connect to arrive and sweep.
+            await asyncio.sleep(min(0.5, self.startup_sync_grace_s))
+        current = self.runtime.ruleset
+        if current is None or current.revision != cached_revision:
+            return  # on_ruleset already received a newer revision and swept
+        if self.runtime.state is AgentState.ENFORCING:
+            log.info("running startup sweep with cached ruleset rev=%d", cached_revision)
+            await self.core.sweep_running()
 
     async def _watch_connection(self) -> None:
         """Keep the participant's indicator honest about connectivity."""
@@ -535,6 +563,8 @@ class LabSentinelAgent:
             if connected != last:
                 last = connected
                 self.core.set_connected(connected)
+                if connected:
+                    await self.core.flush_offline_violations()
             await asyncio.sleep(1.0)
 
     async def _find_dashboard(self) -> str | None:
@@ -670,6 +700,40 @@ def _wmi_source() -> EventProcessSource | None:
     from labsentinel_agent.platform.win_detector import WmiProcessStartSource
 
     return WmiProcessStartSource(poll_ms=100)
+
+
+def _visible_windows() -> list[tuple[str, str]]:
+    """Return (process_name, title) for all visible top-level windows.
+
+    Preserves multiple windows owned by the same browser PID (e.g. Chrome/Edge
+    running several windows simultaneously).
+    """
+    import psutil
+
+    from labsentinel_agent.platform.win_process import (
+        build_window_index,
+        local_visible_windows,
+    )
+
+    pairs = local_visible_windows()
+    if not pairs:
+        pairs = list(build_window_index().items())
+
+    pid_names: dict[int, str] = {}
+    out: list[tuple[str, str]] = []
+    for pid, title in pairs:
+        if not title:
+            continue
+        name = pid_names.get(pid)
+        if name is None:
+            try:
+                name = psutil.Process(pid).name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                name = ""
+            pid_names[pid] = name
+        if name:
+            out.append((name, title))
+    return out
 
 
 def _snapshot() -> list[ProcessInfo]:
