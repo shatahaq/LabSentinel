@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -93,6 +94,7 @@ class AgentCore:
         status_sink: StatusSink | None = None,
         policy: PolicyManager | None = None,
         streamer: Streamer | None = None,
+        max_offline_queue: int = 50,
     ) -> None:
         self._rt = runtime
         self._cache = cache
@@ -107,6 +109,8 @@ class AgentCore:
         self._connected = False
         self._client: DashboardClient | None = None
         self._sweep_lock = asyncio.Lock()
+        self._offline_queue: deque[ViolationRecord] = deque(maxlen=max_offline_queue)
+        self._flush_lock = asyncio.Lock()
 
     def attach_client(self, client: DashboardClient) -> None:
         self._client = client
@@ -120,6 +124,7 @@ class AgentCore:
             self.sync_browser_policy()
             if self._rt.state is AgentState.ENFORCING:
                 await self.sweep_running()
+        await self.flush_offline_violations()
 
     def sync_browser_policy(self) -> None:
         """Make the browser policy match the current state and ruleset.
@@ -264,8 +269,12 @@ class AgentCore:
             log.warning("could not update participant indicator", exc_info=True)
 
     # -- violation emission -------------------------------------------------
-    async def emit_violation(self, rec: ViolationRecord) -> bool:
-        """Send a violation to the dashboard. Returns False if it was not sent."""
+    @property
+    def pending_offline_violations(self) -> int:
+        """Number of violations queued locally while disconnected."""
+        return len(self._offline_queue)
+
+    async def _send_violation(self, rec: ViolationRecord) -> bool:
         if self._client is None:
             return False
         payload = ViolationPayload(
@@ -282,10 +291,37 @@ class AgentCore:
                 else None
             ),
         )
-        sent = await self._client.send_event(payload)
-        if not sent:
-            log.info("violation %s not sent (offline); kept enforcing locally", rec.subject)
+        return await self._client.send_event(payload)
+
+    async def emit_violation(
+        self, rec: ViolationRecord, *, queue_if_offline: bool = True
+    ) -> bool:
+        """Send a violation to the dashboard; queue it locally if offline."""
+        sent = await self._send_violation(rec)
+        if not sent and queue_if_offline:
+            self._offline_queue.append(rec)
+            log.info(
+                "violation %s queued for retry (offline queue=%d)",
+                rec.subject,
+                len(self._offline_queue),
+            )
         return sent
+
+    async def flush_offline_violations(self) -> int:
+        """Deliver queued offline violations in FIFO order once reconnected."""
+        if not self._offline_queue or self._client is None:
+            return 0
+        flushed = 0
+        async with self._flush_lock:
+            while self._offline_queue:
+                rec = self._offline_queue[0]
+                if not await self._send_violation(rec):
+                    break
+                self._offline_queue.popleft()
+                flushed += 1
+        if flushed:
+            log.info("flushed %d queued offline violation(s) to dashboard", flushed)
+        return flushed
 
     # -- sweeps -------------------------------------------------------------
     async def sweep_running(self) -> None:

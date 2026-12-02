@@ -1,8 +1,9 @@
-"""Supplementary site-violation detection from the active window title.
+"""Supplementary site-violation detection from visible browser window titles.
 
-The browser policy does the actual blocking. This watcher only *records* a
-suspected visit by reading the foreground window's title and matching it against
-the blocklist's keywords/domains.
+The browser policy does the actual blocking. This watcher *records* suspected
+visits by reading the foreground window title and (when ``all_windows`` is
+supplied) all other visible browser windows, then matching them against the
+blocklist's keywords/domains.
 
 It is deliberately conservative and clearly labelled, because the signal is weak:
 a window title is not a URL. A page merely *mentioning* a blocked site in its
@@ -11,7 +12,7 @@ Violations from here carry ``detected_from_title=True`` so the dashboard can
 present them as "terdeteksi dari judul jendela" rather than as hard evidence.
 
 To avoid flooding the dashboard, the same title is reported at most once per
-dedup window, and only while a browser is in the foreground.
+dedup window, and only for known browser processes.
 """
 
 from __future__ import annotations
@@ -27,16 +28,30 @@ from labsentinel_shared.rules import RuleSet, SiteRule
 
 log = logging.getLogger("labsentinel.agent.titlewatch")
 
-# Only these foreground processes are considered; the policy layer only covers
-# Chromium browsers anyway, and other apps produce meaningless matches.
-BROWSER_PROCESSES: frozenset[str] = frozenset({"chrome.exe", "msedge.exe"})
+# Browser executables monitored for window-title site detection.
+BROWSER_PROCESSES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "firefox.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    }
+)
 
-# Chrome/Edge append this to the window title; strip it before matching so the
-# browser's own name never counts as page content.
-_TITLE_SUFFIXES = (
-    " - google chrome",
-    " - microsoft edge",
-    " and 1 more page - personal - microsoft edge",
+# Browsers append their own name (and sometimes profile/tab counts) to the
+# window title; strip it before matching so the browser name never counts as
+# page content.
+_TITLE_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\s+and\s+\d+\s+more\s+pages?\s+-\s+[^-]+-\s+microsoft edge$", re.I),
+    re.compile(r"\s+-\s+(?:personal|work|inprivate)\s+-\s+microsoft edge$", re.I),
+    re.compile(r"\s+-\s+microsoft edge$", re.I),
+    re.compile(r"\s+-\s+google chrome$", re.I),
+    re.compile(r"\s+-\s+brave$", re.I),
+    re.compile(r"\s+-\s+mozilla firefox$", re.I),
+    re.compile(r"\s+-\s+opera$", re.I),
+    re.compile(r"\s+-\s+vivaldi$", re.I),
 )
 
 # Matches "https://" and also the wildcard form "*://" used in URLBlocklist.
@@ -78,7 +93,7 @@ def domain_tokens(pattern: str) -> set[str]:
     """Reduce a URLBlocklist pattern to meaningful name tokens.
 
     ``*://*.facebook.com/*`` -> ``{"facebook"}``;  ``chat.openai.com`` ->
-    ``{"chat", "openai"}``. Generic parts (www, com, id, ...) are dropped so a
+    ``{"openai"}``. Generic parts (www, com, id, ...) are dropped so a
     title cannot match on them.
     """
     p = _SCHEME_RE.sub("", pattern.strip().lower())
@@ -90,9 +105,10 @@ def domain_tokens(pattern: str) -> set[str]:
 
 def normalize_title(title: str) -> str:
     t = title.strip().lower()
-    for suffix in _TITLE_SUFFIXES:
-        if t.endswith(suffix):
-            t = t[: -len(suffix)]
+    for pat in _TITLE_SUFFIX_PATTERNS:
+        stripped = pat.sub("", t)
+        if stripped != t:
+            t = stripped
             break
     return t.strip()
 
@@ -114,6 +130,8 @@ def match_title(title: str, rules: tuple[SiteRule, ...]) -> TitleHit | None:
 
 # (process_name, window_title) of the foreground window.
 ForegroundProvider = Callable[[], tuple[str, str]]
+# List of (process_name, window_title) across all visible top-level windows.
+AllWindowsProvider = Callable[[], list[tuple[str, str]]]
 HitSink = Callable[[TitleHit], Awaitable[None]]
 
 
@@ -125,12 +143,14 @@ class TitleWatcher:
         ruleset_provider: Callable[[], RuleSet | None],
         enabled: Callable[[], bool],
         on_hit: HitSink,
+        all_windows: AllWindowsProvider | None = None,
         interval_s: float = 2.0,
         dedup_window_s: float = 120.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._foreground = foreground
+        self._all_windows = all_windows
         self._ruleset = ruleset_provider
         self._enabled = enabled
         self._on_hit = on_hit
@@ -155,24 +175,43 @@ class TitleWatcher:
                 log.warning("title watch tick failed", exc_info=True)
 
     async def check_once(self) -> TitleHit | None:
-        """Evaluate the foreground window once. Returns the hit it reported."""
+        """Evaluate foreground + optional visible browser windows once.
+
+        Returns the first new hit reported during this tick, or None.
+        """
         if not self._enabled():
             return None
         ruleset = self._ruleset()
         if ruleset is None or not ruleset.site_blocklist:
             return None
 
-        process, title = self._foreground()
-        if (process or "").strip().lower() not in BROWSER_PROCESSES:
-            return None
+        candidates: list[tuple[str, str]] = [self._foreground()]
+        if self._all_windows is not None:
+            try:
+                candidates.extend(self._all_windows())
+            except Exception:
+                log.debug("all_windows enumeration failed", exc_info=True)
 
-        hit = match_title(title, ruleset.site_blocklist)
-        if hit is None:
-            return None
-        if self._is_duplicate(normalize_title(title)):
-            return None
-        await self._on_hit(hit)
-        return hit
+        seen_pairs: set[tuple[str, str]] = set()
+        first_hit: TitleHit | None = None
+        for process, title in candidates:
+            proc_name = (process or "").strip().lower()
+            if proc_name not in BROWSER_PROCESSES:
+                continue
+            pair = (proc_name, title)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+
+            hit = match_title(title, ruleset.site_blocklist)
+            if hit is None:
+                continue
+            if self._is_duplicate(normalize_title(title)):
+                continue
+            await self._on_hit(hit)
+            if first_hit is None:
+                first_hit = hit
+        return first_hit
 
     def _is_duplicate(self, key: str) -> bool:
         now = self._clock()

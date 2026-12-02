@@ -1,10 +1,17 @@
 """Whitelist matching with layered identity verification.
 
 Runs only on processes the safety gate marked EVALUABLE. A process is allowed
-only if its name is whitelisted AND it passes any identity checks pinned to that
-rule (expected path fragment and/or SHA-256). This defeats the classic evasion
-of renaming ``game.exe`` to ``chrome.exe``: the name matches but the hash/path
-does not, so it is flagged as impersonation.
+only if its name is whitelisted AND it passes identity verification:
+
+1. Explicit rule pinning (``expected_path_contains`` and/or ``expected_sha256``),
+   when configured by the administrator.
+2. Built-in anti-impersonation path heuristics for default-whitelisted binaries
+   (``chrome.exe``, ``msedge.exe``, ``explorer.exe``) when no explicit pinning
+   is set — rejecting executables launched from user-writable staging folders
+   such as ``Downloads``, ``Desktop``, ``Temp``, ``Public``, or ``Recycle.Bin``.
+
+This defeats the classic evasion of renaming ``game.exe`` to ``chrome.exe``
+even when an administrator has not manually pinned a SHA-256 hash.
 """
 
 from __future__ import annotations
@@ -14,6 +21,39 @@ from enum import StrEnum
 
 from labsentinel_agent.enforce.identity import HashCache, ProcessInfo
 from labsentinel_shared.rules import DEFAULT_WHITELIST, AppRule, RuleSet
+
+# Directory segments where legitimate browser/shell binaries are never installed.
+# Paths are normalized to lowercase forward slashes with leading/trailing slashes
+# before substring matching, so "/downloads/" matches "C:\Users\u\Downloads\chrome.exe"
+# without false positives on unrelated names.
+SUSPICIOUS_PATH_SEGMENTS: tuple[str, ...] = (
+    "/downloads/",
+    "/desktop/",
+    "/documents/",
+    "/appdata/local/temp/",
+    "/temp/",
+    "/tmp/",
+    "/users/public/",
+    "/$recycle.bin/",
+    "/music/",
+    "/videos/",
+    "/pictures/",
+)
+
+
+def is_suspicious_executable_path(
+    exe_path: str | None,
+    *,
+    segments: tuple[str, ...] = SUSPICIOUS_PATH_SEGMENTS,
+) -> str | None:
+    """Return the matched suspicious path segment, or None if the path looks normal."""
+    if not exe_path:
+        return None
+    normalized = "/" + exe_path.strip().replace("\\", "/").lower().lstrip("/")
+    for seg in segments:
+        if seg in normalized:
+            return seg
+    return None
 
 
 class MatchVerdict(StrEnum):
@@ -45,7 +85,16 @@ class WhitelistMatcher:
         # Find a rule with pinned identity for this name, if any.
         rule = self._find_rule(name, ruleset)
         if rule is None or (rule.expected_sha256 is None and rule.expected_path_contains is None):
-            # Default-whitelisted (e.g. browsers) or no pinning -> allow by name.
+            # Built-in anti-impersonation heuristic for default-whitelisted
+            # binaries (browsers / shell) when no explicit pinning is set.
+            if name in DEFAULT_WHITELIST:
+                hit_seg = is_suspicious_executable_path(proc.exe_path)
+                if hit_seg is not None:
+                    return MatchResult(
+                        MatchVerdict.IMPERSONATION,
+                        f"'{name}' launched from suspicious path segment "
+                        f"'{hit_seg}' ('{proc.exe_path}')",
+                    )
             return MatchResult(MatchVerdict.ALLOWED, f"'{name}' whitelisted by name")
 
         # Path check.

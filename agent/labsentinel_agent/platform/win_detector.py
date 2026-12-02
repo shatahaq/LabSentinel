@@ -3,8 +3,8 @@
 Subscribes to ``Win32_ProcessStartTrace`` and emits a ProcessInfo for each new
 process. WMI's watcher is blocking, so it runs in a worker thread and hands
 events back to the asyncio loop. If WMI is unavailable (no admin / disabled),
-the caller falls back to PollingProcessSource — this keeps detection working
-without aggressive polling.
+the watcher exits cleanly with a ``RuntimeError`` so ``HybridProcessSource``
+continues seamlessly with ``PollingProcessSource``.
 
 Requires administrative privileges for the trace subscription; verified on the
 manual checklist.
@@ -13,6 +13,7 @@ manual checklist.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sys
 import threading
@@ -29,7 +30,7 @@ _IS_WINDOWS = sys.platform == "win32"
 class WmiProcessStartSource:
     """Low-latency process-start events via WMI, bridged to asyncio."""
 
-    def __init__(self, *, poll_ms: int = 500) -> None:
+    def __init__(self, *, poll_ms: int = 100) -> None:
         self._poll_ms = poll_ms
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -52,8 +53,10 @@ class WmiProcessStartSource:
         if not self.available():
             raise RuntimeError("WMI not available; use PollingProcessSource")
 
+        self._stop.clear()
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[int] = asyncio.Queue()
+        queue: asyncio.Queue[int | None] = asyncio.Queue()
+        worker_error: list[Exception] = []
 
         def _worker() -> None:
             import pythoncom
@@ -63,21 +66,30 @@ class WmiProcessStartSource:
             try:
                 conn = wmi.WMI()
                 watcher = conn.Win32_ProcessStartTrace.watch_for()
+                log.info("WMI Win32_ProcessStartTrace active (poll_ms=%d)", self._poll_ms)
                 while not self._stop.is_set():
                     try:
                         event = watcher(timeout_ms=self._poll_ms)
                     except wmi.x_wmi_timed_out:
                         continue
-                    except Exception:
-                        log.warning("WMI watcher error", exc_info=True)
+                    except Exception as exc:
+                        worker_error.append(exc)
+                        log.warning("WMI watcher error: %s", exc)
                         break
                     try:
                         pid = int(event.ProcessID)
                     except (AttributeError, ValueError):
                         continue
                     loop.call_soon_threadsafe(queue.put_nowait, pid)
+            except Exception as exc:
+                worker_error.append(exc)
+                log.warning("WMI subscription failed (likely needs Administrator): %s", exc)
             finally:
                 pythoncom.CoUninitialize()
+                # Wake up the asyncio consumer immediately when the worker exits.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, None)
+
 
         self._thread = threading.Thread(target=_worker, name="wmi-procwatch", daemon=True)
         self._thread.start()
@@ -88,8 +100,17 @@ class WmiProcessStartSource:
                     pid = await asyncio.wait_for(queue.get(), timeout=0.5)
                 except TimeoutError:
                     continue
+                if pid is None:
+                    break
                 info: ProcessInfo | None = await loop.run_in_executor(None, process_info_for, pid)
                 if info is not None:
-                    await on_start(info)
+                    try:
+                        await on_start(info)
+                    except Exception:
+                        log.warning(
+                            "WMI on_start handler failed for pid=%d", info.pid, exc_info=True
+                        )
+            if worker_error and not self._stop.is_set():
+                raise RuntimeError(f"WMI watcher failed: {worker_error[0]}") from worker_error[0]
         finally:
             self._stop.set()

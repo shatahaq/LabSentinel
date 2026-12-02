@@ -96,3 +96,32 @@ def test_hashcache_rehashes_on_change(tmp_path: Path) -> None:
 
 def test_hashcache_missing_file_returns_none(tmp_path: Path) -> None:
     assert HashCache().sha256(tmp_path / "nope.exe") is None
+
+
+# -------------------------------------- built-in anti-impersonation heuristics
+def test_default_browser_in_suspicious_folder_flagged_as_impersonation() -> None:
+    rs = RuleSet(revision=1)
+    matcher = WhitelistMatcher()
+    for bad_path in (
+        r"C:\Users\student\Downloads\chrome.exe",
+        r"C:\Users\student\Desktop\msedge.exe",
+        r"C:\Users\student\AppData\Local\Temp\chrome.exe",
+        r"C:\Users\Public\chrome.exe",
+    ):
+        name = Path(bad_path.replace("\\", "/")).name
+        res = matcher.check(_proc(name, path=bad_path), rs)
+        assert res.verdict is MatchVerdict.IMPERSONATION, bad_path
+        assert "suspicious path" in res.reason
+
+
+def test_default_browser_in_legitimate_install_paths_allowed() -> None:
+    rs = RuleSet(revision=1)
+    matcher = WhitelistMatcher()
+    for ok_path in (
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Users\student\AppData\Local\Google\Chrome\Application\chrome.exe",
+    ):
+        name = Path(ok_path.replace("\\", "/")).name
+        res = matcher.check(_proc(name, path=ok_path), rs)
+        assert res.verdict is MatchVerdict.ALLOWED, ok_path
